@@ -6184,13 +6184,13 @@ export const AntigravityBridgePlugin = async (input = {}, options = {}) => {
         },
       },
       // Magpie's usage hook; OpenCode ignores this extension. agy owns auth.
-      usage: async getAuth => {
-        if (!magpie) return readUsage()
+      usage: async (getAuth, _provider, callOptions) => {
+        if (!magpie) return readUsage(callOptions)
         try {
           const account = boundAccount(await getAuth())
           if (!nativeUsage.has(account.key)) nativeUsage.set(account.key,
             createUsageReader(findAgy, { resolveAccounts: () => [{ ...account, name: null }] }))
-          return await nativeUsage.get(account.key)()
+          return await nativeUsage.get(account.key)(callOptions)
         } catch (error) {
           // A row whose profile is gone can only be fixed by signing it in
           // again (or removing it); say so, so Magpie marks the row.

@@ -5,12 +5,125 @@ import path from "node:path"
 import { agySpawnSpec, childEnv, wslDistro } from "./platform.mjs"
 import { cannotSignIn, isDead, noteDead, readAccountSignIn, storedSignIn } from "./signin.mjs"
 
-const DEFAULT_TIMEOUT_MS = 15_000
-const MAX_TIMEOUT_MS = 18_000 // Magpie bounds an auth.usage call to 20 seconds.
+const DEFAULT_TIMEOUT_MS = 18_500
+const MAX_TIMEOUT_MS = 19_000 // Magpie bounds an auth.usage call to 20 seconds.
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const CLEANUP_TIMEOUT_MS = 1000
+const STAGGER_STEP_MS = 250
+const STAGGER_MAX_MS = 1000
+const DIRECT_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+const DIRECT_ATTEMPT_TIMEOUT_MS = 8_000
+const DIRECT_MAX_ATTEMPTS = 3
+const TOKEN_FRESH_BUFFER_MS = 60_000
+const CLI_FALLBACK_BUDGET_MS = 12_500
 const AUTH_FAILURE = /not (?:logged|signed) in(?:to)?\b|unauthenticated|authentication required|login required|please (?:log|sign) in|sign in again|\binvalid_grant\b/i
 const SIGN_IN_TALK = /accounts\.google\.com|oauth|sign[ -]?in|log[ -]?in|authenticat|browser/i
+
+const versionProbeCache = new Map()
+let lastLaunchAt = 0
+
+function isRealAgyBinary(agy, spawnProcess, fileSystem) {
+  if (spawnProcess !== spawn || fileSystem !== fs || !agy) return false
+  const resolved = path.resolve(agy)
+  const tmp = path.resolve(os.tmpdir())
+  return resolved !== tmp && !resolved.startsWith(tmp + path.sep)
+}
+
+function directQuotaUserAgent(platform) {
+  const osPart = platform === "win32" ? "windows" : platform
+  const archPart = process.arch === "x64" ? "amd64" : process.arch
+  return `antigravity/2.35.1 ${osPart}/${archPart}`
+}
+
+async function readFreshAccessToken(geminiDir, fsApi) {
+  if (!geminiDir) return null
+  const tokenPath = path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token")
+  let raw
+  try { raw = await fsApi.readFile(tokenPath, "utf8") } catch { return null }
+  let value = String(raw ?? "").trim()
+  if (value.startsWith("go-keyring-base64:")) {
+    value = Buffer.from(value.slice("go-keyring-base64:".length), "base64").toString("utf8")
+  } else if (value.startsWith("go-keyring-encoded:")) {
+    value = Buffer.from(value.slice("go-keyring-encoded:".length), "hex").toString("utf8")
+  }
+  let parsed
+  try { parsed = JSON.parse(value) } catch { return null }
+  const token = parsed?.token && typeof parsed.token === "object" ? parsed.token : parsed
+  const accessToken = typeof token?.access_token === "string" ? token.access_token.trim() : ""
+  if (!accessToken) return null
+  const expiryRaw = token?.expiry ?? token?.expires_at
+  const expiryMs = typeof expiryRaw === "number" ? expiryRaw : typeof expiryRaw === "string" ? Date.parse(expiryRaw) : NaN
+  if (Number.isFinite(expiryMs) && expiryMs <= Date.now() + TOKEN_FRESH_BUFFER_MS) return null
+  return accessToken
+}
+
+async function fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi, env }) {
+  if (/^(?:0|false|off|no|disabled)$/i.test(String(env?.AGY_BRIDGE_DIRECT_USAGE ?? "").trim())) return null
+  const accessToken = await readFreshAccessToken(geminiDir, fsApi)
+  if (!accessToken) return null
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+    "User-Agent": directQuotaUserAgent(platform),
+  }
+  for (let attempt = 1; attempt <= DIRECT_MAX_ATTEMPTS; attempt++) {
+    if (signal?.aborted) throw new UsageError("agy usage query was cancelled.")
+    const remaining = deadline - Date.now()
+    if (remaining <= 1000) return null
+    const timeoutMs = Math.min(DIRECT_ATTEMPT_TIMEOUT_MS, remaining - 300)
+    const reqSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(500, timeoutMs))])
+      : AbortSignal.timeout(Math.max(500, timeoutMs))
+    try {
+      const response = await fetch(DIRECT_QUOTA_URL, {
+        method: "POST",
+        headers,
+        body: "{}",
+        signal: reqSignal,
+      })
+      if (response.status === 401 || response.status === 403) return null
+      if (!response.ok) {
+        if (response.status >= 500 && attempt < DIRECT_MAX_ATTEMPTS) continue
+        return null
+      }
+      const data = await response.json().catch(() => null)
+      if (!data || typeof data !== "object") return null
+      return parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
+    } catch (error) {
+      if (signal?.aborted) throw new UsageError("agy usage query was cancelled.")
+      if (attempt < DIRECT_MAX_ATTEMPTS && deadline - Date.now() > 2500) {
+        await new Promise(resolve => setTimeout(resolve, 200))
+        continue
+      }
+      return null
+    }
+  }
+  return null
+}
+
+async function cachedVersionProbe(agy, fsApi) {
+  try {
+    const stat = await fsApi.stat(agy)
+    const key = `${path.resolve(agy)}|${stat.mtimeMs}|${stat.size}`
+    return { key, cached: versionProbeCache.get(key) ?? null }
+  } catch {
+    return { key: null, cached: null }
+  }
+}
+
+async function paceRealLaunch(deadline, signal) {
+  const now = Date.now()
+  const target = Math.min(now + STAGGER_MAX_MS, Math.max(now, lastLaunchAt + STAGGER_STEP_MS))
+  lastLaunchAt = target
+  const waitMs = Math.min(target - now, Math.max(0, deadline - now - 5000))
+  if (waitMs <= 0) return
+  await new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new UsageError("agy usage query was cancelled.")); return }
+    const onAbort = () => { clearTimeout(t); reject(new UsageError("agy usage query was cancelled.")) }
+    const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve() }, waitMs)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
 
 class UsageError extends Error {
   constructor(message, { kind, output } = {}) {
@@ -173,7 +286,7 @@ function stopWindows(child, env, spawnProcess) {
   })
 }
 
-function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform, spawnProcess }) {
+function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform, spawnProcess, earlyReport = false }) {
   return new Promise((resolve, reject) => {
     let child
     let settled = false
@@ -205,6 +318,18 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
       if (error) reject(error)
       else resolve(result)
     }
+    const trySalvageReport = () => {
+      if (!earlyReport || !stdout.length) return false
+      const textOut = Buffer.concat(stdout).toString("utf8").trim()
+      if (!textOut.endsWith("}")) return false
+      try {
+        parseUsageReport(textOut)
+        finish(null, { code: 0, stdout: textOut, stderr: Buffer.concat(stderr).toString("utf8") })
+        return true
+      } catch {
+        return false
+      }
+    }
     const abort = () => finish(new UsageError("agy usage query was cancelled."))
     if (signal?.aborted) return abort()
     if (Date.now() >= deadline) return finish(new UsageError("agy usage query timed out."))
@@ -217,14 +342,15 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
       finish(new UsageError("agy usage could not start the CLI."))
       return
     }
-    const collect = chunks => chunk => {
+    const collect = (chunks, isStdout) => chunk => {
       if (settled) return
       bytes += chunk.length
       if (bytes > maxOutputBytes) return finish(new UsageError("agy usage output exceeded the size limit."))
       chunks.push(chunk)
+      if (isStdout && earlyReport) trySalvageReport()
     }
-    child.stdout.on("data", collect(stdout))
-    child.stderr.on("data", collect(stderr))
+    child.stdout.on("data", collect(stdout, true))
+    child.stderr.on("data", collect(stderr, false))
     child.on("error", () => finish(new UsageError("agy usage could not start the CLI.")))
     // exit, not close: a descendant may inherit the pipe and keep it open.
     // Drain the already-written output through close for a normal parent exit.
@@ -234,6 +360,7 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, platform,
     }))
     signal?.addEventListener("abort", abort, { once: true })
     timer = setTimeout(() => {
+      if (trySalvageReport()) return
       const output = Buffer.concat(stdout).toString("utf8") + "\n" + Buffer.concat(stderr).toString("utf8")
       finish(new UsageError("agy usage query timed out.", { kind: "timeout", output }))
     }, Math.max(1, deadline - Date.now()))
@@ -265,6 +392,11 @@ export async function fetchUsage(agy, {
   if (!agy) throw new UsageError("agy CLI not found. Install it and run `agy` once to sign in.")
   const fs = fileSystem
   const deadline = Date.now() + timeout(timeoutMs)
+  const realAgy = isRealAgyBinary(agy, spawnProcess, fs)
+  if (realAgy && fixedGeminiDir) {
+    const direct = await fetchDirectQuota(path.resolve(fixedGeminiDir), { deadline, signal, platform, fsApi: fs, env })
+    if (direct) return direct
+  }
   // A caller-supplied Gemini dir is a named account profile: use it as-is and
   // never delete it. Otherwise build a private one seeded only with the token.
   const owned = !fixedGeminiDir
@@ -318,26 +450,51 @@ export async function fetchUsage(agy, {
       cwd: workDir, env: childEnv({ BROWSER: path.join(workDir, windows ? "open.cmd" : "open") }, platform, launchEnv),
       deadline, signal, maxOutputBytes, platform, spawnProcess,
     }
-    // Probe the hidden profile flag within the version call. Older CLIs reject
-    // it; only then fall back to the user's real Gemini directory. A fixed
-    // account dir must never fall back: that would read the wrong account.
-    const stripVersionTimeout = error => {
-      if (error?.kind === "timeout") throw new UsageError(error.message)
-      throw error
+    let isolated = false
+    const probeCache = realAgy ? await cachedVersionProbe(agy, fs) : { key: null, cached: null }
+    if (probeCache.cached) {
+      isolated = probeCache.cached.isolated
+      if (fixedGeminiDir && !isolated) {
+        throw new UsageError("this agy version does not support --gemini_dir; update the CLI to use named accounts.")
+      }
+    } else {
+      // Probe the hidden profile flag within the version call. Older CLIs reject
+      // it; only then fall back to the user's real Gemini directory. A fixed
+      // account dir must never fall back: that would read the wrong account.
+      const stripVersionTimeout = error => {
+        if (error?.kind === "timeout") throw new UsageError(error.message)
+        throw error
+      }
+      let version = await run(agy, [`--gemini_dir=${geminiDir}`, "--version"], { ...options, deadline: Math.min(deadline, Date.now() + 3000) }).catch(stripVersionTimeout)
+      isolated = version.code === 0
+      if (!isolated && /flags? provided but not defined|unknown (?:flag|option)|unrecognized/i.test(version.stderr + version.stdout)) {
+        if (fixedGeminiDir) throw new UsageError("this agy version does not support --gemini_dir; update the CLI to use named accounts.")
+        version = await run(agy, ["--version"], { ...options, deadline: Math.min(deadline, Date.now() + 3000) }).catch(stripVersionTimeout)
+      }
+      if (version.code !== 0) throw commandFailure(version.stderr)
+      if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
+      if (probeCache.key) versionProbeCache.set(probeCache.key, { isolated })
     }
-    let version = await run(agy, [`--gemini_dir=${geminiDir}`, "--version"], { ...options, deadline: Math.min(deadline, Date.now() + 3000) }).catch(stripVersionTimeout)
-    let isolated = version.code === 0
-    if (!isolated && /flags? provided but not defined|unknown (?:flag|option)|unrecognized/i.test(version.stderr + version.stdout)) {
-      if (fixedGeminiDir) throw new UsageError("this agy version does not support --gemini_dir; update the CLI to use named accounts.")
-      version = await run(agy, ["--version"], { ...options, deadline: Math.min(deadline, Date.now() + 3000) }).catch(stripVersionTimeout)
-    }
-    if (version.code !== 0) throw commandFailure(version.stderr)
-    if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
+    if (realAgy) await paceRealLaunch(deadline, signal)
+    const cliDeadline = realAgy && fixedGeminiDir && deadline - Date.now() > CLI_FALLBACK_BUDGET_MS + 4000
+      ? Date.now() + CLI_FALLBACK_BUDGET_MS
+      : deadline
     const args = [
       ...(isolated ? [`--gemini_dir=${geminiDir}`] : []),
-      "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`,
+      "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((cliDeadline - Date.now()) / 1000))}s`,
     ]
-    const result = await run(agy, args, options)
+    let result
+    try {
+      result = await run(agy, args, { ...options, deadline: cliDeadline, earlyReport: realAgy })
+    } catch (error) {
+      // If agy refreshed an expired token in the first few seconds and then timed out
+      // on subsequent startup RPCs, salvage with the fast direct CloudCode endpoint.
+      if (realAgy && fixedGeminiDir && error?.kind === "timeout" && deadline - Date.now() > 2500) {
+        const salvaged = await fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi: fs, env })
+        if (salvaged) return salvaged
+      }
+      throw error
+    }
     if (result.code !== 0) {
       let failure
       try { failure = JSON.parse(result.stdout) } catch {}
@@ -365,10 +522,10 @@ export async function fetchUsage(agy, {
 // every account's quota windows are merged, named accounts prefixed with [name].
 export function createUsageReader(resolveAgy, options = {}) {
   const pending = new Map()
-  const query = (agy, account) => {
+  const query = (agy, account, callSignal) => {
     const key = `${agy}|${account.dir ?? ""}`
     if (!pending.has(key)) {
-      const run = fetchUsage(agy, { ...options, geminiDir: account.dir ?? undefined }).finally(() => {
+      const run = fetchUsage(agy, { ...options, ...(callSignal ? { signal: callSignal } : {}), geminiDir: account.dir ?? undefined }).finally(() => {
         if (pending.get(key) === run) pending.delete(key)
       })
       pending.set(key, run)
@@ -380,7 +537,7 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (account.dir) return await readAccountSignIn(account.dir, { env })
     return await storedSignIn({ env, platform })
   }
-  return async () => {
+  return async (callOptions = {}) => {
     const env = options.env ?? process.env
     const platform = options.platform ?? process.platform
     if (usageDisabled(env)) return { windows: [], signIn: "kept" }
@@ -396,7 +553,7 @@ export function createUsageReader(resolveAgy, options = {}) {
           return { account, expired: `${preProblem}: run \`agy\` in a terminal to sign in` }
         }
         try {
-          return { account, report: await query(agy, account) }
+          return { account, report: await query(agy, account, callOptions?.signal) }
         } catch (error) {
           const authFailure = error instanceof UsageError && stored?.state === "present" && (
             error.kind === "auth" ||

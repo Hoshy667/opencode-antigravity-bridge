@@ -15,16 +15,16 @@ const report = groups => ({ status: "SUCCESS", command: { name: "usage", data: {
 const group = (buckets, name = "Gemini Models") => ({ name, buckets })
 const bucket = (overrides = {}) => ({ id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.75, ...overrides })
 
-test("maps all groups/cadences to display-only Magpie windows, without invented identity", () => {
+test("maps Gemini groups/cadences to display-only Magpie windows and filters out non-Gemini pools, without invented identity", () => {
   const result = parseUsageReport(report([
     group([bucket(), bucket({ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.5 })]),
     group([bucket({ id: "3p-5h", remaining_fraction: 0 }), bucket({ id: "3p-weekly", window: "weekly", remaining_fraction: 1 })], "Claude and GPT models"),
     group([bucket({ id: "gemini-argon-weekly", window: "weekly", remaining_fraction: 0.53 })], "Gemini 4 Argon"),
   ]))
-  assert.equal(result.windows.length, 5)
-  assert.deepEqual(result.windows.map(w => w.name), ["Gemini · 5 hours", "Gemini · 7 days", "Claude & GPT · 5 hours", "Claude & GPT · 7 days", "Gemini 4 Argon · 7 days"])
-  assert.deepEqual(result.windows.map(w => w.used), [25, 50, 100, 0, 47])
-  assert.deepEqual(result.windows.map(w => w.span), [18000, 604800, 18000, 604800, 604800])
+  assert.equal(result.windows.length, 3)
+  assert.deepEqual(result.windows.map(w => w.name), ["Gemini · 5 hours", "Gemini · 7 days", "Gemini 4 Argon · 7 days"])
+  assert.deepEqual(result.windows.map(w => w.used), [25, 50, 47])
+  assert.deepEqual(result.windows.map(w => w.span), [18000, 604800, 604800])
   assert.ok(result.windows.every(w => w.aside === true))
   assert.equal(result.plan, undefined)
   assert.equal(result.user, undefined)
@@ -74,6 +74,7 @@ test("requires a successful usage command with at least one enabled measured buc
     "invalid-json", {}, { status: "ERROR", error: "secret@example.com" },
     { ...report([group([bucket()])]), command: { name: "models", data: {} } },
     report([]), report([group([bucket({ disabled: true })])]),
+    report([group([bucket({ id: "3p-5h", remaining_fraction: 0.5 })], "Claude and GPT models")]),
     report([group([bucket({ remaining_fraction: undefined })])]),
     report([group([{ remaining_fraction: 0.5 }])]),
   ]) {

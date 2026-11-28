@@ -176,6 +176,17 @@ function cadence(bucket, id, name) {
   return { name: name || id }
 }
 
+function isGeminiQuotaGroup(pool, group) {
+  if (/\bgemini\b/i.test(pool)) return true
+  const rawName = text(field(group, "displayName", "display_name")) || text(group?.name)
+  if (rawName) return false
+  return Array.isArray(group?.buckets) && group.buckets.some(bucket => {
+    const id = text(field(bucket, "bucketId", "bucket_id")) || text(bucket?.id)
+    const label = text(field(bucket, "displayName", "display_name")) || text(bucket?.name)
+    return /\bgemini\b/i.test(`${id} ${label}`)
+  })
+}
+
 // agy's command report is not its token-usage object or a model-availability list.
 // Unknown quota is not evidence of exhaustion or a full allowance.
 export function parseUsageReport(value) {
@@ -191,6 +202,7 @@ export function parseUsageReport(value) {
   for (const group of Array.isArray(groups) ? groups : []) {
     const pool = (text(field(group, "displayName", "display_name")) || text(group?.name) || "Quota")
       .replace(/\s+models$/i, "").replace(/\s+and\s+/gi, " & ")
+    if (!isGeminiQuotaGroup(pool, group)) continue
     for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
       const id = text(field(bucket, "bucketId", "bucket_id")) || text(bucket?.id)
       if (!id || bucket?.disabled === true) continue

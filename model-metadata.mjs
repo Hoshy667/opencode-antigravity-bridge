@@ -3,14 +3,14 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
-import { wslDistro } from "./platform.mjs"
+import { fetchWithProxy, wslDistro } from "./platform.mjs"
 
 const execFileAsync = promisify(execFile)
 
 const PROD_BASE_URL = "https://cloudcode-pa.googleapis.com"
 const DAILY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
 const METADATA_TTL_MS = 5 * 60 * 1000
-const REQUEST_TIMEOUT_MS = 3500
+const REQUEST_TIMEOUT_MS = 7000
 const KEYCHAIN_TIMEOUT_MS = 1500
 const EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max)$/i
 
@@ -132,7 +132,7 @@ async function readAccountToken(account, agyPath) {
 
 async function postCloudCode(baseUrl, rpcMethod, accessToken, body) {
   const url = `${baseUrl.replace(/\/+$/, "")}/v1internal:${rpcMethod}`
-  const response = await fetch(url, {
+  const response = await fetchWithProxy(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,

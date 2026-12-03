@@ -6,7 +6,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createGunzip } from "node:zlib"
-import { childEnv, ownAgyPath } from "./platform.mjs"
+import { childEnv, fetchWithProxy, ownAgyPath } from "./platform.mjs"
 
 const MANIFESTS = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/"
 export const AGY_MANUAL = process.platform === "win32"
@@ -54,7 +54,7 @@ export async function readManifest(platform = agyPlatform(), { signal } = {}) {
   const url = manifestBase() + platform + ".json"
   let res
   try {
-    res = await fetch(url, { signal })
+    res = await fetchWithProxy(url, { signal })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new Error(`couldn't reach Antigravity's release server: ${error?.message || error}`)
@@ -113,7 +113,7 @@ function writeTo(file, mode) {
 }
 
 async function download(url, file, signal) {
-  const res = await fetch(url, { signal })
+  const res = await fetchWithProxy(url, { signal })
   if (!res.ok || !res.body) {
     try { await res.body?.cancel() } catch {}
     throw new Error(`downloading agy failed: ${res.status}`)

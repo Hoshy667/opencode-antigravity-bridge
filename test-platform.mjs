@@ -200,3 +200,25 @@ test("WSL quota and context unlock reject before touching host credentials or la
   assert.throws(() => wslPath("//server/share", "Ubuntu", "win32"), /UNC/)
   assert.throws(() => wslAgyPath({ ...env, AGY_PATH: "agy --foo; echo bad" }, "win32"), /one executable/)
 })
+
+test("proxyForUrl resolves HTTP/HTTPS/ALL_PROXY and honors NO_PROXY and loopback bypasses", async () => {
+  const { proxyForUrl } = await import("./platform.mjs")
+  const env = {
+    HTTPS_PROXY: "http://127.0.0.1:8080",
+    HTTP_PROXY: "127.0.0.1:8081",
+    NO_PROXY: "localhost,127.0.0.1,.internal.example,10.0.0.0/8,192.168.0.0/16,direct.example:8443",
+  }
+  assert.equal(proxyForUrl("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", env), "http://127.0.0.1:8080/")
+  assert.equal(proxyForUrl("http://example.com/file", env), "http://127.0.0.1:8081/")
+  assert.equal(proxyForUrl("https://api.internal.example/v1", env), null)
+  assert.equal(proxyForUrl("https://internal.example/v1", env), null)
+  assert.equal(proxyForUrl("https://10.2.3.4/health", env), null)
+  assert.equal(proxyForUrl("https://192.168.1.5/health", env), null)
+  assert.equal(proxyForUrl("https://direct.example:8443/v1", env), null)
+  assert.equal(proxyForUrl("https://direct.example/v1", env), "http://127.0.0.1:8080/")
+  assert.equal(proxyForUrl("http://127.0.0.1:12345/local", { HTTP_PROXY: "http://127.0.0.1:8081" }), null)
+  assert.equal(proxyForUrl("https://[::1]:12345/local", { HTTPS_PROXY: "http://127.0.0.1:8080" }), null)
+  assert.equal(proxyForUrl("https://example.com/", { ALL_PROXY: "http://127.0.0.1:9000" }), "http://127.0.0.1:9000/")
+  assert.equal(proxyForUrl("https://example.com/", { ALL_PROXY: "socks5://127.0.0.1:1080" }), null)
+  assert.equal(proxyForUrl("https://example.com/", { HTTPS_PROXY: "http://127.0.0.1:8080", NO_PROXY: "*" }), null)
+})

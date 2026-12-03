@@ -197,3 +197,95 @@ export function windowsMcpShim(executable, server) {
   }
   return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${quote(executable)} ${quote(server)}\r\n`
 }
+
+function ipv4ToInt(host) {
+  const parts = host.split(".")
+  if (parts.length !== 4) return null
+  let value = 0
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const octet = Number(part)
+    if (octet < 0 || octet > 255) return null
+    value = ((value << 8) | octet) >>> 0
+  }
+  return value
+}
+
+function matchesCidr(host, rule) {
+  const slash = rule.indexOf("/")
+  if (slash <= 0) return false
+  const bits = Number(rule.slice(slash + 1))
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false
+  const hostIp = ipv4ToInt(host)
+  const netIp = ipv4ToInt(rule.slice(0, slash))
+  if (hostIp === null || netIp === null) return false
+  if (bits === 0) return true
+  const mask = (0xffffffff << (32 - bits)) >>> 0
+  return (hostIp & mask) === (netIp & mask)
+}
+
+function isLoopbackHost(hostname) {
+  const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  return bare === "localhost" || bare === "::1" || bare === "127.0.0.1" || bare.startsWith("127.")
+}
+
+function bypassProxy(url, env) {
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (isLoopbackHost(host)) return true
+  const raw = env?.NO_PROXY ?? env?.no_proxy ?? windowsEnv(env || {}, "NO_PROXY") ?? ""
+  const entries = String(raw).split(/[,\s]+/).map(item => item.trim().toLowerCase()).filter(Boolean)
+  const port = url.port || (url.protocol === "https:" ? "443" : "80")
+  for (const entry of entries) {
+    if (entry === "*") return true
+    if (entry.includes("/") && matchesCidr(host, entry)) return true
+    let pattern = entry
+    let patternPort = ""
+    const colon = entry.lastIndexOf(":")
+    if (colon > 0 && !entry.includes("]")) {
+      const maybePort = entry.slice(colon + 1)
+      if (/^\d+$/.test(maybePort)) {
+        pattern = entry.slice(0, colon)
+        patternPort = maybePort
+      }
+    }
+    if (patternPort && patternPort !== port) continue
+    const clean = pattern.replace(/^\.+/, "")
+    if (!clean) continue
+    if (host === clean || host.endsWith("." + clean)) return true
+  }
+  return false
+}
+
+export function proxyForUrl(targetUrl, env = process.env) {
+  let url
+  try { url = new URL(targetUrl) } catch { return null }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null
+  if (bypassProxy(url, env)) return null
+  const pick = (...names) => {
+    for (const name of names) {
+      const value = env?.[name] ?? windowsEnv(env || {}, name)
+      if (typeof value === "string" && value.trim()) return value.trim()
+    }
+    return ""
+  }
+  const primary = url.protocol === "https:"
+    ? pick("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    : pick("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+  if (!primary) return null
+  const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(primary) ? primary : `http://${primary}`
+  try {
+    const parsed = new URL(normalized)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export function fetchWithProxy(url, init = {}, env = process.env) {
+  if (typeof Bun !== "undefined" && init?.proxy === undefined) {
+    const proxy = proxyForUrl(url, env)
+    if (proxy) return fetch(url, { ...init, proxy })
+  }
+  return fetch(url, init)
+}

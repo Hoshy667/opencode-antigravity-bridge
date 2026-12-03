@@ -1,38 +1,45 @@
 import { spawn } from "node:child_process"
+import fsSync from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { agySpawnSpec, childEnv, wslDistro } from "./platform.mjs"
+import { agySpawnSpec, childEnv, fetchWithProxy, wslDistro } from "./platform.mjs"
 import { cannotSignIn, isDead, noteDead, readAccountSignIn, storedSignIn } from "./signin.mjs"
 
-const DEFAULT_TIMEOUT_MS = 18_500
-const MAX_TIMEOUT_MS = 19_000 // Magpie bounds an auth.usage call to 20 seconds.
+const DEFAULT_TIMEOUT_MS = 17_500
+const MAX_TIMEOUT_MS = 18_000 // Leave cleanup + IPC headroom under Magpie's 20s auth.usage cap.
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const CLEANUP_TIMEOUT_MS = 1000
 const STAGGER_STEP_MS = 250
 const STAGGER_MAX_MS = 1000
 const DIRECT_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-const DIRECT_ATTEMPT_TIMEOUT_MS = 8_000
-const DIRECT_MAX_ATTEMPTS = 3
+const DIRECT_ATTEMPT_TIMEOUT_MS = 4_500
+const DIRECT_MAX_ATTEMPTS = 2
+const DIRECT_UNSUPPORTED_TTL_MS = 10 * 60 * 1000
 const TOKEN_FRESH_BUFFER_MS = 60_000
-const CLI_FALLBACK_BUDGET_MS = 12_500
+const CLI_FALLBACK_BUDGET_MS = 14_000
 const AUTH_FAILURE = /not (?:logged|signed) in(?:to)?\b|unauthenticated|authentication required|login required|please (?:log|sign) in|sign in again|\binvalid_grant\b/i
 const SIGN_IN_TALK = /accounts\.google\.com|oauth|sign[ -]?in|log[ -]?in|authenticat|browser/i
 
 const versionProbeCache = new Map()
 let lastLaunchAt = 0
+let directUnsupportedUntil = 0
 
 function isRealAgyBinary(agy, spawnProcess, fileSystem) {
   if (spawnProcess !== spawn || fileSystem !== fs || !agy) return false
   const resolved = path.resolve(agy)
-  const tmp = path.resolve(os.tmpdir())
-  return resolved !== tmp && !resolved.startsWith(tmp + path.sep)
+  const tmpRoots = [path.resolve(os.tmpdir())]
+  try {
+    const realTmp = fsSync.realpathSync(os.tmpdir())
+    if (realTmp && !tmpRoots.includes(realTmp)) tmpRoots.push(realTmp)
+  } catch {}
+  return !tmpRoots.some(tmp => resolved === tmp || resolved.startsWith(tmp + path.sep))
 }
 
 function directQuotaUserAgent(platform) {
   const osPart = platform === "win32" ? "windows" : platform
   const archPart = process.arch === "x64" ? "amd64" : process.arch
-  return `antigravity/2.35.1 ${osPart}/${archPart}`
+  return `antigravity/2.37.0 ${osPart}/${archPart}`
 }
 
 async function readFreshAccessToken(geminiDir, fsApi) {
@@ -59,6 +66,7 @@ async function readFreshAccessToken(geminiDir, fsApi) {
 
 async function fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi, env }) {
   if (/^(?:0|false|off|no|disabled)$/i.test(String(env?.AGY_BRIDGE_DIRECT_USAGE ?? "").trim())) return null
+  if (Date.now() < directUnsupportedUntil) return null
   const accessToken = await readFreshAccessToken(geminiDir, fsApi)
   if (!accessToken) return null
   const headers = {
@@ -69,32 +77,46 @@ async function fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi, 
   for (let attempt = 1; attempt <= DIRECT_MAX_ATTEMPTS; attempt++) {
     if (signal?.aborted) throw new UsageError("agy usage query was cancelled.")
     const remaining = deadline - Date.now()
-    if (remaining <= 1000) return null
-    const timeoutMs = Math.min(DIRECT_ATTEMPT_TIMEOUT_MS, remaining - 300)
+    if (remaining <= 1500) return null
+    const timeoutMs = Math.min(DIRECT_ATTEMPT_TIMEOUT_MS, remaining - 500)
     const reqSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(500, timeoutMs))])
       : AbortSignal.timeout(Math.max(500, timeoutMs))
+    let response
     try {
-      const response = await fetch(DIRECT_QUOTA_URL, {
+      response = await fetchWithProxy(DIRECT_QUOTA_URL, {
         method: "POST",
         headers,
         body: "{}",
         signal: reqSignal,
-      })
-      if (response.status === 401 || response.status === 403) return null
-      if (!response.ok) {
-        if (response.status >= 500 && attempt < DIRECT_MAX_ATTEMPTS) continue
-        return null
-      }
-      const data = await response.json().catch(() => null)
-      if (!data || typeof data !== "object") return null
-      return parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
-    } catch (error) {
+      }, env)
+    } catch {
       if (signal?.aborted) throw new UsageError("agy usage query was cancelled.")
-      if (attempt < DIRECT_MAX_ATTEMPTS && deadline - Date.now() > 2500) {
+      // Only retry when enough budget remains so CLI fallback is never starved.
+      if (attempt < DIRECT_MAX_ATTEMPTS && deadline - Date.now() > 11_000) {
         await new Promise(resolve => setTimeout(resolve, 200))
         continue
       }
+      return null
+    }
+    if (response.status === 401 || response.status === 403) return null
+    if (!response.ok) {
+      if (response.status >= 500 && attempt < DIRECT_MAX_ATTEMPTS && deadline - Date.now() > 11_000) {
+        await new Promise(resolve => setTimeout(resolve, 200))
+        continue
+      }
+      return null
+    }
+    const data = await response.json().catch(() => null)
+    if (!data || typeof data !== "object") return null
+    try {
+      const report = parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
+      directUnsupportedUntil = 0
+      return report
+    } catch {
+      // Endpoint answered 200 without required Gemini quota buckets; skip direct
+      // probes temporarily so refreshes go straight to agy -p /usage with full budget.
+      directUnsupportedUntil = Date.now() + DIRECT_UNSUPPORTED_TTL_MS
       return null
     }
   }
@@ -488,7 +510,8 @@ export async function fetchUsage(agy, {
       if (probeCache.key) versionProbeCache.set(probeCache.key, { isolated })
     }
     if (realAgy) await paceRealLaunch(deadline, signal)
-    const cliDeadline = realAgy && fixedGeminiDir && deadline - Date.now() > CLI_FALLBACK_BUDGET_MS + 4000
+    const canDirectSalvage = realAgy && fixedGeminiDir && Date.now() >= directUnsupportedUntil
+    const cliDeadline = canDirectSalvage && deadline - Date.now() > CLI_FALLBACK_BUDGET_MS + 3000
       ? Date.now() + CLI_FALLBACK_BUDGET_MS
       : deadline
     const args = [
@@ -501,7 +524,7 @@ export async function fetchUsage(agy, {
     } catch (error) {
       // If agy refreshed an expired token in the first few seconds and then timed out
       // on subsequent startup RPCs, salvage with the fast direct CloudCode endpoint.
-      if (realAgy && fixedGeminiDir && error?.kind === "timeout" && deadline - Date.now() > 2500) {
+      if (canDirectSalvage && error?.kind === "timeout" && deadline - Date.now() > 2500) {
         const salvaged = await fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi: fs, env })
         if (salvaged) return salvaged
       }

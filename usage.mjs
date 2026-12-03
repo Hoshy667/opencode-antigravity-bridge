@@ -10,8 +10,8 @@ const DEFAULT_TIMEOUT_MS = 17_500
 const MAX_TIMEOUT_MS = 18_000 // Leave cleanup + IPC headroom under Magpie's 20s auth.usage cap.
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const CLEANUP_TIMEOUT_MS = 1000
-const STAGGER_STEP_MS = 250
-const STAGGER_MAX_MS = 1000
+const STAGGER_STEP_MS = 100
+const STAGGER_MAX_MS = 400
 const DIRECT_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 const DIRECT_ATTEMPT_TIMEOUT_MS = 4_500
 const DIRECT_MAX_ATTEMPTS = 2
@@ -64,8 +64,12 @@ async function readFreshAccessToken(geminiDir, fsApi) {
   return accessToken
 }
 
+function directUsageEnabled(env) {
+  return /^(?:1|true|on|yes|enabled)$/i.test(String(env?.AGY_BRIDGE_DIRECT_USAGE ?? "").trim())
+}
+
 async function fetchDirectQuota(geminiDir, { deadline, signal, platform, fsApi, env }) {
-  if (/^(?:0|false|off|no|disabled)$/i.test(String(env?.AGY_BRIDGE_DIRECT_USAGE ?? "").trim())) return null
+  if (!directUsageEnabled(env)) return null
   if (Date.now() < directUnsupportedUntil) return null
   const accessToken = await readFreshAccessToken(geminiDir, fsApi)
   if (!accessToken) return null
@@ -510,7 +514,7 @@ export async function fetchUsage(agy, {
       if (probeCache.key) versionProbeCache.set(probeCache.key, { isolated })
     }
     if (realAgy) await paceRealLaunch(deadline, signal)
-    const canDirectSalvage = realAgy && fixedGeminiDir && Date.now() >= directUnsupportedUntil
+    const canDirectSalvage = realAgy && fixedGeminiDir && directUsageEnabled(env) && Date.now() >= directUnsupportedUntil
     const cliDeadline = canDirectSalvage && deadline - Date.now() > CLI_FALLBACK_BUDGET_MS + 3000
       ? Date.now() + CLI_FALLBACK_BUDGET_MS
       : deadline
